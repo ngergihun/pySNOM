@@ -160,7 +160,7 @@ class GwyImage(Image):
 
     @data.setter
     def data(self, value):
-        self._data = value.data
+        self._data = np.asarray(value.data if hasattr(value, "data") else value)
         self.xres, self.yres = np.shape(self._data)
         if self._data is None:
             raise ValueError(

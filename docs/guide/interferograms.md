@@ -13,6 +13,51 @@ data, params = NeaSpectralReader("interferogram.txt").read()
 ifg = NeaInterferogram(data, params)
 ```
 
+## Spike correction
+
+`SpikeCorrection` removes spikes that appear only in single runs. It compares all runs
+at each mirror position and replaces spikes with the median of the runs. Before that,
+the runs are scaled to the same level, so slow drifts between them do not hide the
+spikes.
+
+It works with an array with the shape `(runs, points)`. Use the complex signal to
+correct amplitude and phase together:
+
+```python
+import numpy as np
+from pySNOM.interferograms import SpikeCorrection
+
+runs = ifg.data["O2A"] * np.exp(1j * ifg.data["O2P"])
+runs = runs.reshape(ifg.parameters["Averaging"], -1)
+
+correction = SpikeCorrection(threshold=15)
+corrected = correction.transform(runs)
+```
+
+To choose the threshold, check that it lies between the scores of the spikes and of all
+other values in `correction.score(runs)`.
+
+To correct all harmonics, detect the spikes in one of them and replace the same values
+in the others. Change only the values at the spikes, because the unmodulated signal
+`O0A` can be negative, and its sign would be lost:
+
+```python
+spikes = correction.detect(runs)
+mask = spikes.ravel()
+for order in range(6):
+    amplitude, phase = ifg.data[f"O{order}A"], ifg.data[f"O{order}P"]
+    runs = (amplitude * np.exp(1j * phase)).reshape(spikes.shape)
+    corrected = correction.transform(runs, spikes).ravel()
+    ifg.data[f"O{order}A"] = np.where(mask, np.abs(corrected), amplitude)
+    ifg.data[f"O{order}P"] = np.where(mask, np.angle(corrected), phase)
+```
+
+This example is for a single point.
+
+At least three runs are needed, and the correction is more reliable with more of them.
+Valid values can be replaced if the signal was lost in many of the runs, so check
+interferograms with many detected spikes. Correct spikes before the baseline.
+
 ## Baseline correction
 
 `BaselineCorrection` removes slow drifts of the signal level, for example, from

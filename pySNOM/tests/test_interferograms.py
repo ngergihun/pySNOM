@@ -11,6 +11,7 @@ from pySNOM.interferograms import (
     ProcessSingleChannel,
     ProcessMultiChannels,
     ProcessAllPoints,
+    SpikeCorrection,
     Tools,
 )
 
@@ -237,6 +238,16 @@ class TestBaselineCorrection(SimulatedMap):
         out = BaselineCorrection(1).transform(self.ifg, self.maxis)
         np.testing.assert_array_equal(np.isnan(out), np.isnan(self.ifg))
 
+    def test_smoothness(self):
+        def roughness(smoothness):
+            baseline = BaselineCorrection(
+                1, burst_region=REGION, jumps=(), smoothness=smoothness
+            ).calculate(self.ifg, self.maxis)
+            return np.sum(np.diff(baseline[:, :, :250], 2) ** 2)
+
+        self.assertLess(roughness(1e6), 0.1 * roughness(1e4))
+        self.assertLess(roughness(1e4), 0.1 * roughness(1e2))
+
     def test_region_to_the_end(self):
         baseline = BaselineCorrection(1, burst_region=(250, 1000)).calculate(
             self.ifg, self.maxis
@@ -278,6 +289,146 @@ class TestBaselineCorrection(SimulatedMap):
         self.assertTrue(np.all(np.isfinite(amplitude)))
 
 
+class TestSpikeCorrection(unittest.TestCase):
+    """Complex interferogram with the signal level of 1. There are enough runs to avoid
+    accidental detections, and spikes are much larger than noise."""
+
+    RUNS = 32
+
+    def setUp(self):
+        rng = np.random.RandomState(0)
+        noise = 0.003 * rng.normal(size=(2, self.RUNS, 50))
+        self.ifg = np.exp(1j) + noise[0] + 1j * noise[1]
+        self.spikes = np.zeros(self.ifg.shape, dtype=bool)
+
+    def add_spike(self, run, point, factor=2.0):
+        self.spikes[run, point] = True
+        self.ifg[run, point] *= factor
+
+    def assert_corrected(self, correction, ifg, level=1.0):
+        original = ifg.copy()
+        np.testing.assert_array_equal(correction.detect(ifg), self.spikes)
+        out = correction.transform(ifg)
+        self.assertEqual(out.shape, ifg.shape)
+        self.assertEqual(out.dtype, ifg.dtype)
+        np.testing.assert_array_equal(ifg, original)  # the input is not changed
+        np.testing.assert_array_equal(out[~self.spikes], ifg[~self.spikes])
+        np.testing.assert_allclose(out[self.spikes], level, rtol=0.05)
+
+    def test_calculated_by_hand(self):
+        # the median of each run is 10, and the median of runs is 10, 10, 10, 10, 11
+        ifg = np.array(
+            [
+                [10, 11, 9, 12, 10],
+                [11, 10, 10, 9, 11],
+                [8, 9, 12, 10, 30],
+            ]
+        )
+        # the typical deviation is 1 at all positions, the last run is 2 times noisier
+        expected = [
+            [0, 1, 1, 2, 1],
+            [1, 0, 0, 1, 0],
+            [1, 0.5, 1, 0, 9.5],
+        ]
+        levels = np.array([[1], [2], [3]])
+        correction = SpikeCorrection(threshold=5)
+        # the score depends neither on levels of the runs nor on the phase
+        for factor in (1, -1, 1j):
+            with self.subTest(factor):
+                runs = ifg * levels * factor
+                np.testing.assert_allclose(correction.score(runs), expected, atol=1e-12)
+                corrected = runs.copy()
+                corrected[2, 4] = 11 * 3 * factor
+                np.testing.assert_allclose(correction.transform(runs), corrected)
+
+    def test_complex(self):
+        self.add_spike(3, 20)
+        self.add_spike(4, 20, 0.7)
+        self.add_spike(0, 10, np.exp(1j))  # only the phase is different
+        self.assert_corrected(SpikeCorrection(), self.ifg, np.exp(1j))
+
+    def test_real(self):
+        self.add_spike(3, 20)
+        self.add_spike(0, 10, 0.5)
+        self.assert_corrected(SpikeCorrection(), np.abs(self.ifg))
+
+    def test_no_spikes(self):
+        np.testing.assert_array_equal(SpikeCorrection().transform(self.ifg), self.ifg)
+
+    def test_threshold(self):
+        self.add_spike(3, 20)
+        score = SpikeCorrection().score(self.ifg)
+        self.assertEqual(score.shape, self.ifg.shape)
+        self.assertLess(np.max(score[~self.spikes]), 15)
+        self.assertGreater(score[3, 20], 15)
+        correction = SpikeCorrection(threshold=score[3, 20] + 1)
+        self.assertFalse(np.any(correction.detect(self.ifg)))
+
+    def test_given_spikes(self):
+        # spikes detected in another harmonic
+        self.spikes[3, 20] = True
+        out = SpikeCorrection().transform(self.ifg, self.spikes)
+        np.testing.assert_array_equal(out != self.ifg, self.spikes)
+        np.testing.assert_allclose(out[3, 20], np.exp(1j), rtol=0.05)
+        with self.assertRaises(ValueError):
+            SpikeCorrection().transform(self.ifg, self.spikes[0])
+
+    def test_runs_with_different_levels(self):
+        # the signal decreases to a half during the measurement
+        self.ifg *= np.linspace(1, 0.5, self.RUNS)[:, None]
+        self.add_spike(-1, 20)
+        # replaced with a value at the level of the last run
+        self.assert_corrected(SpikeCorrection(), self.ifg, 0.5 * np.exp(1j))
+
+    def test_noisy_run(self):
+        noise = np.random.RandomState(1).normal(scale=0.06, size=50)
+        self.ifg[7] += noise
+        score = SpikeCorrection().score(self.ifg)
+        self.assertLess(np.max(score), 15)
+        self.assertLessEqual(np.median(score[7]), 1 + 1e-9)
+
+    def test_noisy_position(self):
+        # large differences between all runs, for example, next to the centerburst
+        self.ifg[:, 10] += np.random.RandomState(1).normal(scale=0.5, size=self.RUNS)
+        self.add_spike(3, 20)
+        np.testing.assert_array_equal(SpikeCorrection().detect(self.ifg), self.spikes)
+
+    def test_no_signal(self):
+        self.add_spike(3, 20)
+        self.ifg[5] = 0
+        self.assert_corrected(SpikeCorrection(), self.ifg, np.exp(1j))
+        zeros = np.zeros(self.ifg.shape)
+        out = SpikeCorrection().transform(zeros, self.spikes)
+        np.testing.assert_array_equal(out, zeros)
+
+    def test_unknown_values(self):
+        self.add_spike(3, 20)
+        self.ifg[5, 20] = np.nan  # a single run
+        self.ifg[:, 30] = np.nan  # all runs
+        correction = SpikeCorrection()
+        np.testing.assert_array_equal(correction.detect(self.ifg), self.spikes)
+        np.testing.assert_array_equal(
+            np.isnan(correction.transform(self.ifg)), np.isnan(self.ifg)
+        )
+
+    def test_map(self):
+        self.add_spike(3, 20)
+        ifg = np.array([[self.ifg], [100 * self.ifg[::-1]]])
+        out = SpikeCorrection().transform(ifg)
+        self.assertEqual(out.shape, (2, 1, self.RUNS, 50))
+        for index in ((0, 0), (1, 0)):
+            np.testing.assert_array_equal(
+                out[index], SpikeCorrection().transform(ifg[index])
+            )
+
+    def test_invalid_shape(self):
+        for ifg in (self.ifg[0], self.ifg.ravel(), self.ifg[:2]):
+            with self.subTest(ifg.shape), self.assertRaises(ValueError):
+                SpikeCorrection().transform(ifg)
+            with self.subTest(ifg.shape), self.assertRaises(ValueError):
+                SpikeCorrection().transform(ifg, np.zeros(ifg.shape, dtype=bool))
+
+
 class TestDetectJumps(SimulatedMap):
     def test_estimate_burst_region(self):
         self.assertEqual(
@@ -293,6 +444,16 @@ class TestDetectJumps(SimulatedMap):
         self.assertEqual(Tools.detect_jumps(ifg, self.maxis), [100.5, 360.5])
         self.assertEqual(Tools.detect_jumps(ifg, self.maxis, (90, 340)), [360.5])
         self.assertEqual(Tools.detect_jumps(ifg * np.nan, self.maxis), [])
+
+    def test_different_mirror_positions(self):
+        # the same signal, but each interferogram is measured from another position
+        ifg = (self.ifg + self.jump)[0, :2]
+        maxis = np.stack((self.maxis, self.maxis + 10))
+        ifg[1] = np.interp(maxis[1], self.maxis, ifg[1])
+        self.assertEqual(Tools.detect_jumps(ifg, maxis), [100.5])
+        self.assertEqual(
+            Tools.estimate_burst_region(ifg, maxis), (BURST - 25, BURST + 25)
+        )
 
     def test_signal_loss_is_not_jump(self):
         self.ifg[:, :, 150:152] -= 3

@@ -2,12 +2,13 @@
 
 This module provides :class:`NeaInterferogram`, a container for raw
 interferogram channels and their acquisition parameters, transformations for
-interpolation, baseline correction, and Fourier processing, and
+interpolation, baseline and spike correction, and Fourier processing, and
 :class:`Tools` utilities for reshaping data and analysing measurement steps.
 """
 
 import numpy as np
 import copy
+import warnings
 from enum import Enum
 from functools import lru_cache
 from typing import NamedTuple
@@ -421,6 +422,176 @@ class BaselineCorrection(Transformation):
         """
         baseline, level = self._calculate(ifg, maxis)
         return np.subtract(_as_real_array(ifg), baseline) + level
+
+
+class SpikeCorrection(Transformation):
+    """Replace spikes in single runs with the median of all runs.
+
+    Runs (repeated scans) of the same point are compared at each mirror position:
+
+    1. Each run is divided by its level, the median of its absolute values, so that
+       slow drifts between runs do not hide spikes.
+    2. The deviation of each run from the median of all runs is calculated. If the
+       interferograms are complex, it includes changes of the phase.
+    3. The score is the deviation divided by the typical deviation at that mirror
+       position, and by the noise of the run if it is noisier than usual.
+    4. Values with a score above the threshold are replaced with the median, scaled
+       back to the level of the run.
+
+    The correction needs at least three runs, and is more reliable if there are more
+    of them. The median is only correct if most of the runs are valid, so valid values
+    can be replaced if the signal was lost in many runs.
+
+    Amplitude and phase are corrected together if they are combined into a complex
+    array, ``amplitude * exp(1j * phase)``. The result is also complex: its absolute
+    value is the corrected amplitude and its angle is the corrected phase. If only the
+    amplitude is given, as a real array, spikes that are mostly changes of the phase
+    can be missed, and the phase has to be corrected separately. Real arrays also need
+    more runs, at least about 16, because valid values are more often detected as
+    spikes.
+
+    Parameters
+    ----------
+    threshold : float, optional
+        Minimal score of a spike. Use :meth:`score` to check that it lies between
+        the scores of spikes and of all other values.
+
+    Examples
+    --------
+    Correct amplitude and phase of the second harmonic of a
+    :class:`NeaInterferogram` ``ifg`` measured at a single point:
+
+    >>> runs = ifg.data["O2A"] * np.exp(1j * ifg.data["O2P"])
+    >>> runs = runs.reshape(ifg.parameters["Averaging"], -1)  # (runs, points)
+    >>> correction = SpikeCorrection(threshold=15)
+    >>> corrected = correction.transform(runs)
+    >>> ifg.data["O2A"] = np.abs(corrected).ravel()
+    >>> ifg.data["O2P"] = np.angle(corrected).ravel()
+
+    Replace the same values in another harmonic:
+
+    >>> spikes = correction.detect(runs)
+    >>> runs = ifg.data["O3A"] * np.exp(1j * ifg.data["O3P"])
+    >>> corrected = correction.transform(runs.reshape(spikes.shape), spikes)
+    """
+
+    def __init__(self, threshold=15):
+        self.threshold = threshold
+
+    @staticmethod
+    def _leveled_runs(ifg):
+        """Return runs divided by their levels, the median of the runs, and the
+        levels."""
+        if ifg.ndim < 2:
+            raise ValueError("The array has to have the shape (runs, points).")
+        if ifg.shape[-2] < 3:
+            raise ValueError("At least three runs are needed to correct spikes.")
+        level = _nanmedian(np.abs(ifg), axis=-1)
+        level[level == 0] = 1  # runs without any signal
+        runs = ifg / level
+        median = _nanmedian(runs.real, axis=-2)
+        if np.iscomplexobj(runs):
+            median = median + 1j * _nanmedian(runs.imag, axis=-2)
+        return runs, median, level
+
+    def score(self, ifg):
+        """Calculate how much the values deviate from the median of all runs.
+
+        Parameters
+        ----------
+        ifg : array_like
+            Runs of an interferogram, see :meth:`transform`.
+
+        Returns
+        -------
+        ndarray
+            Scores with the same shape as `ifg`. Typical values are around 1.
+
+        Raises
+        ------
+        ValueError
+            If `ifg` is not an array of at least three runs.
+
+        Notes
+        -----
+        The score of each value is calculated in these steps:
+
+        1. ``leveled = ifg / level``, where the level of a run is the median of its
+           absolute values. This removes differences of the signal level between runs.
+        2. ``distance = abs(leveled - median)``, where the median is taken over all
+           runs at the same mirror position, separately for real and imaginary parts.
+        3. ``score = distance / typical``, where the typical distance is the median of
+           distances of all runs at the same mirror position. A score of 15 means that
+           the value is 15 times further from the median than is usual there, so larger
+           differences are allowed where all runs differ, for example, next to the
+           centerburst.
+        4. ``score = score / max(noise, 1)``, where the noise of a run is the median of
+           its scores. This lowers the scores of runs that are noisier than usual, but
+           does not increase the scores of others.
+        """
+        runs, median, _ = self._leveled_runs(np.asarray(ifg))
+        distance = np.abs(runs - median)
+        with np.errstate(divide="ignore", invalid="ignore"):  # if runs are the same
+            score = distance / _nanmedian(distance, axis=-2)
+            # runs noisier than usual
+            return score / np.maximum(_nanmedian(score, axis=-1), 1)
+
+    def detect(self, ifg):
+        """Detect spikes without replacing them.
+
+        A value is a spike if its score, see :meth:`score`, is above the threshold.
+
+        Parameters
+        ----------
+        ifg : array_like
+            Runs of an interferogram, see :meth:`transform`.
+
+        Returns
+        -------
+        ndarray of bool
+            Mask with the same shape as `ifg`, true at spikes.
+
+        Raises
+        ------
+        ValueError
+            If `ifg` is not an array of at least three runs.
+        """
+        return self.score(ifg) > self.threshold
+
+    def transform(self, ifg, spikes=None):
+        """Replace spikes in the runs of an interferogram.
+
+        Parameters
+        ----------
+        ifg : array_like
+            Real or complex array with the shape ``(runs, points)``. The runs have to
+            be measured at the same mirror positions. If there are additional axes
+            before these two, for example, for points of a map, each interferogram is
+            processed independently.
+        spikes : array_like of bool, optional
+            Mask with the same shape as `ifg`, true at the values to replace. If
+            omitted, spikes are detected in `ifg`. Use it to replace spikes that were
+            detected in another harmonic with :meth:`detect`.
+
+        Returns
+        -------
+        ndarray
+            Corrected runs with the same shape as `ifg`.
+
+        Raises
+        ------
+        ValueError
+            If `ifg` is not an array of at least three runs or the shape of `spikes`
+            is different.
+        """
+        ifg = np.asarray(ifg)
+        if spikes is None:
+            spikes = self.detect(ifg)
+        spikes = np.asarray(spikes, dtype=bool)
+        if spikes.shape != ifg.shape:
+            raise ValueError("Shapes of interferograms and spikes differ.")
+        _, median, level = self._leveled_runs(ifg)
+        return np.where(spikes, median * level, ifg)
 
 
 class ProcessSingleChannel(Transformation):
@@ -959,6 +1130,17 @@ class Tools:
         if burst_region is None:
             burst_region = _estimate_burst_region(maxis, values)
         return _detect_jumps(maxis, values, sorted(burst_region))
+
+
+# HELPERS FOR SPIKES ------------------------------------------------------------------------------------------------------------------
+
+
+def _nanmedian(values, axis):
+    """Median that keeps the axis. It is NaN, without a warning, if there are no valid
+    values."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        return np.nanmedian(values, axis=axis, keepdims=True)
 
 
 # HELPERS FOR BASELINES ------------------------------------------------------------------------------------------------------------------

@@ -2,16 +2,22 @@
 
 This module provides :class:`NeaInterferogram`, a container for raw
 interferogram channels and their acquisition parameters, transformations for
-interpolation and Fourier processing, and :class:`Tools` utilities for
-reshaping data and analysing measurement steps.
+interpolation, baseline correction, and Fourier processing, and
+:class:`Tools` utilities for reshaping data and analysing measurement steps.
 """
 
 import numpy as np
 import copy
 from enum import Enum
+from functools import lru_cache
+from typing import NamedTuple
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy import signal
 from scipy.fft import fft, fftshift
 from scipy.interpolate import CubicSpline, interp1d
+from scipy.ndimage import median_filter
+from scipy.sparse import diags, identity
+from scipy.sparse.linalg import splu
 from pySNOM.spectra import NeaSpectrum, SingleChannelSpectrum
 import re
 
@@ -266,6 +272,155 @@ class InterpolateInterferogram(Transformation):
             return newifg, newmaxis
         else:
             return ifg, maxis
+
+
+class BaselineCorrection(Transformation):
+    """Subtract a smooth baseline from raw interferograms.
+
+    The baseline is calculated with a Whittaker smoother, separately for each run
+    (repeated scan) of each interferogram. The region around the centerburst does
+    not influence it and is bridged with a straight line. The baseline is smoothed
+    separately on each side of a jump, so it follows the jumps instead of rounding
+    them off.
+
+    Parameters
+    ----------
+    averaging : int
+        Number of runs that are joined in each interferogram, the ``"Averaging"``
+        parameter of :class:`NeaInterferogram`. Use 1 for interferograms with a
+        single run.
+    method : {"independent", "shared"}, optional
+        How the centerburst region and jumps are detected if they are not given.
+        ``"independent"`` detects them in each run separately, so the runs do not
+        influence each other. ``"shared"`` detects them once for each
+        interferogram, from the average of its runs. The baselines are calculated
+        and subtracted separately for each run in both cases.
+    burst_region : tuple of float, optional
+        Start and end of the region around the centerburst, in the units of the
+        mirror-position axis. If omitted, it is detected as in
+        :meth:`Tools.estimate_burst_region`.
+    jumps : sequence of float, optional
+        Positions of sudden, lasting changes of the signal level. If omitted, they
+        are detected as in :meth:`Tools.detect_jumps`. Use an empty sequence if
+        there are none.
+    smoothness : float, optional
+        Larger values give a stiffer baseline.
+
+    Raises
+    ------
+    ValueError
+        If `averaging` is not a positive integer or `method` is not known.
+    """
+
+    def __init__(
+        self,
+        averaging,
+        method="independent",
+        burst_region=None,
+        jumps=None,
+        smoothness=1e4,
+    ):
+        if averaging < 1 or averaging != int(averaging):
+            raise ValueError("The number of runs has to be a positive integer.")
+        if method not in ("independent", "shared"):
+            raise ValueError('The method has to be "independent" or "shared".')
+        self.averaging = int(averaging)
+        self.method = method
+        self.burst_region = burst_region
+        self.jumps = jumps
+        self.smoothness = smoothness
+
+    def _detect(self, maxis, values):
+        """Return the centerburst region and jumps, detected if they are not given."""
+        region = self.burst_region
+        if region is None:
+            region = _estimate_burst_region(maxis, values)
+        region = sorted(region)
+        jumps = self.jumps
+        if jumps is None:
+            jumps = _detect_jumps(maxis, values, region)
+        return region, jumps
+
+    def _calculate(self, ifg, maxis):
+        """Return baselines and their levels at the centerburst."""
+        ifg, maxis = _as_matching_arrays(ifg, maxis)
+        if ifg.shape[-1] % self.averaging:
+            raise ValueError(
+                f"Interferograms with {ifg.shape[-1]} points can not be split into "
+                f"{self.averaging} runs."
+            )
+
+        # separate the runs
+        runs_shape = ifg.shape[:-1] + (
+            self.averaging,
+            ifg.shape[-1] // self.averaging,
+        )
+        ifg_runs, maxis_runs = ifg.reshape(runs_shape), maxis.reshape(runs_shape)
+
+        baseline = np.full(runs_shape, np.nan)
+        level = np.full(runs_shape, np.nan)
+        for point in np.ndindex(ifg.shape[:-1]):
+            runs = _sorted_runs(ifg_runs[point], maxis_runs[point])
+            if self.method == "shared" and runs:
+                region, jumps = self._detect(*_on_common_axis(runs))
+            for run in runs:
+                if self.method == "independent":
+                    region, jumps = self._detect(run.maxis, run.values[None])
+                values = _smooth_baseline(
+                    run.maxis, run.values, region, jumps, self.smoothness
+                )
+                baseline[point][run.index, run.order] = values
+                level[point][run.index] = np.interp(np.mean(region), run.maxis, values)
+        return baseline.reshape(ifg.shape), level.reshape(ifg.shape)
+
+    def calculate(self, ifg, maxis):
+        """Calculate the baselines without subtracting them.
+
+        Parameters
+        ----------
+        ifg : array_like
+            Real-valued interferograms, see :meth:`transform`.
+        maxis : array_like
+            Mirror-position axis, see :meth:`transform`.
+
+        Returns
+        -------
+        ndarray
+            Baselines with the same shape as `ifg`.
+        """
+        baseline, _ = self._calculate(ifg, maxis)
+        return baseline
+
+    def transform(self, ifg, maxis):
+        """Subtract the baseline from an interferogram.
+
+        Each run of the interferogram keeps the level its baseline has in the
+        middle of the centerburst region.
+
+        Parameters
+        ----------
+        ifg : array_like
+            One real-valued interferogram or an array of them with the mirror
+            positions along the last axis, for example, a channel of a
+            :class:`NeaInterferogram`. The runs of an interferogram follow each
+            other. Interferograms do not influence each other.
+        maxis : array_like
+            Mirror-position axis, either common to all interferograms or with the
+            same shape as `ifg`.
+
+        Returns
+        -------
+        ndarray
+            Corrected interferograms with the same shape as `ifg`.
+
+        Raises
+        ------
+        ValueError
+            If the data is complex, the shapes do not match, the interferograms can
+            not be split into runs or there are too few points for a baseline.
+        """
+        baseline, level = self._calculate(ifg, maxis)
+        return np.subtract(_as_real_array(ifg), baseline) + level
 
 
 class ProcessSingleChannel(Transformation):
@@ -737,3 +892,286 @@ class Tools:
             stepspread[i] = np.std(np.diff(maxis[i, :]))
 
         return stepsize, stepspread
+
+    @staticmethod
+    def estimate_burst_region(ifg, maxis):
+        """Estimate the region around the centerburst.
+
+        The centerburst is the largest deviation of the average interferogram
+        from its median. The region extends for 1/16 of the mirror-position range to
+        each side, or over the end of the axis if only a few points would be left
+        there.
+
+        Parameters
+        ----------
+        ifg : array_like
+            Real-valued interferograms with the mirror positions along the last
+            axis.
+        maxis : array_like
+            Mirror-position axis, either common to all interferograms or with the
+            same shape as `ifg`.
+
+        Returns
+        -------
+        tuple of float
+            Start and end of the region.
+
+        Raises
+        ------
+        ValueError
+            If there are no valid values.
+        """
+        runs = _sorted_runs(*_as_matching_arrays(ifg, maxis))
+        if not runs:
+            raise ValueError("The interferograms do not contain any values.")
+        return _estimate_burst_region(*_on_common_axis(runs))
+
+    @staticmethod
+    def detect_jumps(ifg, maxis, burst_region=None):
+        """Detect sudden, lasting changes of the signal level.
+
+        Only the changes common to the interferograms are detected, and short
+        losses of the signal are ignored. Joined runs have to be separated along
+        another axis. Jumps that are closer than about 15 points to the centerburst
+        region, to the ends of the axis or to a larger jump can not be detected.
+
+        Parameters
+        ----------
+        ifg : array_like
+            Real-valued interferograms with the mirror positions along the last
+            axis.
+        maxis : array_like
+            Mirror-position axis, either common to all interferograms or with the
+            same shape as `ifg`.
+        burst_region : tuple of float, optional
+            Start and end of the region around the centerburst, which is ignored.
+            If omitted, it is estimated.
+
+        Returns
+        -------
+        list of float
+            Sorted positions, in the middle between the neighbouring points.
+        """
+        runs = _sorted_runs(*_as_matching_arrays(ifg, maxis))
+        if not runs:
+            return []
+        maxis, values = _on_common_axis(runs)
+        if burst_region is None:
+            burst_region = _estimate_burst_region(maxis, values)
+        return _detect_jumps(maxis, values, sorted(burst_region))
+
+
+# HELPERS FOR BASELINES ------------------------------------------------------------------------------------------------------------------
+
+# Second differences need at least this many points
+MIN_PART_POINTS = 3
+
+# Jump detection, sizes are in points
+JUMP_WINDOW = 15  # length of the line fitted on each side of a possible jump
+JUMP_GAP = 3  # a jump still has to be there if this many points are skipped
+JUMP_MEDIAN = 5  # size of the median filter that removes short losses of the signal
+JUMP_THRESHOLD = 5  # minimal size of a jump relative to the noise
+
+
+def _as_real_array(ifg):
+    if np.iscomplexobj(ifg):
+        raise ValueError("Complex interferograms are not supported.")
+    return np.asarray(ifg, dtype=float)
+
+
+def _as_matching_arrays(ifg, maxis):
+    """Return arrays with the same shape."""
+    ifg = _as_real_array(ifg)
+    maxis = np.asarray(maxis, dtype=float)
+    if maxis.shape not in (ifg.shape, ifg.shape[-1:]):
+        raise ValueError("Shapes of interferograms and mirror positions differ.")
+    return ifg, np.broadcast_to(maxis, ifg.shape)
+
+
+class _Run(NamedTuple):
+    """Single scan with sorted mirror positions and without unknown values."""
+
+    index: int  # of the row
+    order: np.ndarray  # indices that sort the original points
+    maxis: np.ndarray
+    values: np.ndarray
+
+
+def _sorted_runs(ifg, maxis):
+    """Prepare scans, which are along the last axis. Interpolate unknown values. Skip
+    scans without any values."""
+    npoints = ifg.shape[-1]
+    runs = []
+    for index, (values, positions) in enumerate(
+        zip(ifg.reshape(-1, npoints), maxis.reshape(-1, npoints))
+    ):
+        order = np.argsort(positions, kind="stable")
+        order = order[~np.isnan(positions[order])]
+        values, positions = values[order], positions[order]
+        nans = np.isnan(values)
+        if nans.all():
+            continue
+        if nans.any():
+            values[nans] = np.interp(positions[nans], positions[~nans], values[~nans])
+        runs.append(_Run(index, order, positions, values))
+    return runs
+
+
+def _on_common_axis(runs):
+    """Return mirror positions of the first run and values of all runs there, in
+    rows."""
+    maxis = runs[0].maxis
+    return maxis, np.array(
+        [
+            (
+                run.values
+                if np.array_equal(run.maxis, maxis)
+                else np.interp(maxis, run.maxis, run.values)
+            )
+            for run in runs
+        ]
+    )
+
+
+def _estimate_burst_region(maxis, values):
+    mean = np.mean(values, axis=0)
+    burst = maxis[np.argmax(np.abs(mean - np.median(mean)))]
+    halfwidth = (maxis[-1] - maxis[0]) / 16
+    start, stop = burst - halfwidth, burst + halfwidth
+    if 0 < np.sum(maxis <= start) < MIN_PART_POINTS:
+        start = maxis[0] - halfwidth
+    if 0 < np.sum(maxis >= stop) < MIN_PART_POINTS:
+        stop = maxis[-1] + halfwidth
+    return float(start), float(stop)
+
+
+def _baseline_parts(maxis, region, jumps):
+    """Split the axis outside of the region into separately smoothed parts. Return
+    a list of masks."""
+    start, stop = region
+    outside = (maxis <= start) | (maxis >= stop)
+    part = np.searchsorted(np.sort(jumps), maxis) + (len(jumps) + 1) * (maxis >= stop)
+    return [(part == p) & outside for p in np.unique(part[outside])]
+
+
+@lru_cache(maxsize=64)  # interferograms of a map mostly need the same ones
+def _whittaker_smoother(n, smoothness):
+    """Factorized system of a Whittaker smoother for n points."""
+    diff2 = diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(n - 2, n))
+    return splu((identity(n) + smoothness * diff2.T @ diff2).tocsc())
+
+
+def _smooth_baseline(maxis, values, region, jumps, smoothness):
+    """Calculate the baseline of a single run. If there is no data on one side of the
+    region, the baseline is constant there."""
+    parts = _baseline_parts(maxis, region, jumps)
+    if not parts:
+        raise ValueError("There is no data outside of the centerburst region.")
+    baseline = np.empty(len(maxis))
+    for part in parts:
+        npoints = int(np.sum(part))
+        if npoints < MIN_PART_POINTS:
+            start, stop = maxis[part][[0, -1]]
+            raise ValueError(
+                f"Too few points for a baseline between {start:g} and {stop:g}. "
+                "Check the centerburst region and jumps."
+            )
+        baseline[part] = _whittaker_smoother(npoints, float(smoothness)).solve(
+            values[part]
+        )
+
+    inside = (maxis > region[0]) & (maxis < region[1])
+    baseline[inside] = np.interp(maxis[inside], maxis[~inside], baseline[~inside])
+    return baseline
+
+
+def _step_heights(maxis, y, gap_left=0, gap_right=0):
+    """Height of a step before each point: the difference between lines fitted to
+    JUMP_WINDOW points on each side, after skipping the given number of points. It is
+    zero where there are not enough points."""
+    heights = np.zeros(len(maxis))
+    steps = np.arange(JUMP_WINDOW + gap_left, len(maxis) - JUMP_WINDOW - gap_right + 1)
+    if not steps.size:
+        return heights
+
+    # a line for each window, defined with its center, mean value and slope
+    windows = sliding_window_view(maxis, JUMP_WINDOW)
+    centers = np.mean(windows, axis=1)
+    dx = windows - centers[:, None]
+    y_windows = sliding_window_view(y, JUMP_WINDOW)
+    means = np.mean(y_windows, axis=1)
+    slopes = np.sum(dx * y_windows, axis=1) / np.sum(dx**2, axis=1)
+
+    middles = (maxis[steps - 1] + maxis[steps]) / 2
+    left, right = steps - gap_left - JUMP_WINDOW, steps + gap_right
+    heights[steps] = (means[right] + slopes[right] * (middles - centers[right])) - (
+        means[left] + slopes[left] * (middles - centers[left])
+    )
+    return heights
+
+
+def _step_estimates(maxis, y):
+    """Different estimates of step heights, in rows. Short signal losses and fringes
+    next to the centerburst can look like jumps, but not in all of them."""
+    return np.array(
+        [
+            _step_heights(maxis, y),
+            _step_heights(maxis, y, gap_left=JUMP_GAP),
+            _step_heights(maxis, y, gap_right=JUMP_GAP),
+            _step_heights(maxis, median_filter(y, JUMP_MEDIAN, mode="nearest")),
+        ]
+    )
+
+
+def _find_steps(estimates, min_noise):
+    """Return indices of the first points after jumps."""
+
+    def noise(heights):
+        valid = np.abs(heights[heights != 0])
+        return max(1.4826 * np.median(valid), min_noise) if len(valid) else np.inf
+
+    heights, filtered = estimates[0], estimates[-1]
+    same_direction = np.abs(np.sum(np.sign(estimates), axis=0)) == len(estimates)
+    score = same_direction * np.minimum(
+        np.min(np.abs(estimates[:-1]), axis=0) / noise(heights),
+        np.abs(filtered) / noise(filtered),
+    )
+
+    steps = []
+    while np.max(score) > JUMP_THRESHOLD:
+        peak = int(np.argmax(score))
+        # the estimate without gaps is the most precise about the position
+        start = max(peak - JUMP_GAP, 0)
+        steps.append(
+            start + int(np.argmax(np.abs(heights[start : peak + JUMP_GAP + 1])))
+        )
+        score[max(peak - JUMP_WINDOW, 0) : peak + JUMP_WINDOW + 1] = 0
+    return steps
+
+
+def _detect_jumps(maxis, values, region):
+    values = values[np.ptp(values, axis=1) > 0]
+    if not values.size:
+        return []
+
+    # Average so that noisy interferograms have smaller influence
+    diffs = np.abs(np.diff(values, axis=1))
+    noise = np.median(diffs, axis=1)
+    weights = 1 / np.where(noise > 0, noise, np.mean(diffs, axis=1)) ** 2
+    y = np.dot(weights, values) / np.sum(weights)
+
+    start, stop = region
+    parts = [p for p in (maxis <= start, (maxis >= stop) & (maxis > start)) if p.any()]
+    if not parts:
+        return []
+    # Estimate jumps separately on each side of the region, but compare them to
+    # common noise, because a jump could dominate the estimates on a short side
+    estimates = np.hstack([_step_estimates(maxis[p], y[p]) for p in parts])
+    # the limit avoids detecting numerical errors in data without noise
+    min_noise = 1e-3 * max(np.ptp(y[p]) for p in parts)
+    if min_noise == 0:
+        return []
+    maxis = np.hstack([maxis[p] for p in parts])
+    return sorted(
+        float((maxis[i - 1] + maxis[i]) / 2) for i in _find_steps(estimates, min_noise)
+    )

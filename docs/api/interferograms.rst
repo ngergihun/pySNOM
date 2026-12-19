@@ -34,6 +34,7 @@ Simple transformers
 
 	ProcessInterferogram
 	InterpolateInterferogram
+	BaselineCorrection
 
 :class:`NeaInterferogram` transformers
 """"""""""""""""""""""""""""""""""""""

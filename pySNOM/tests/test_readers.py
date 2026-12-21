@@ -1,4 +1,5 @@
 import unittest
+from importlib.util import find_spec
 import os
 import tempfile
 
@@ -20,6 +21,7 @@ class TestReaders(unittest.TestCase):
         np.testing.assert_almost_equal(gwy_image.data[8][8], 15.736936569213867)
         np.testing.assert_almost_equal(gwy_image.data[9][9], 13.609171867370605)
 
+    @unittest.skipIf(find_spec("gsffile") is None, "gsffile is not installed")
     def test_readgsf(self):
         f = "datasets/testPsHet O3A raw.gsf"
         file_reader = readers.GsfReader(os.path.join(pySNOM.__path__[0], f))

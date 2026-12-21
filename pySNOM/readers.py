@@ -7,7 +7,6 @@ filename and info-file helper functions used by the readers.
 """
 
 import gwyfile
-import gsffile
 import numpy as np
 import pandas as pd
 import os
@@ -95,6 +94,9 @@ class GsfReader(Reader):
         gwyfile.objects.GwyDataField
             Data field built from the GSF data and its real size/offset metadata.
         """
+        # Imported here because gsffile is not available for Python 3.9.
+        import gsffile
+
         data, metadata = gsffile.read_gsf(self.filename)
         channel = gwyfile.objects.GwyDataField(
             data,

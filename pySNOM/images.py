@@ -289,15 +289,14 @@ class SimpleNormalize(MaskedTransformation):
         if mask is not None:
             data = mask * data
 
-        match self.method:
-            case "median":
-                norm = np.nanmedian(data)
-            case "mean":
-                norm = np.nanmean(data)
-            case "manual":
-                norm = self.value
-            case "min":
-                norm = np.nanmin(data)
+        if self.method == "median":
+            norm = np.nanmedian(data)
+        elif self.method == "mean":
+            norm = np.nanmean(data)
+        elif self.method == "manual":
+            norm = self.value
+        elif self.method == "min":
+            norm = np.nanmin(data)
 
         return norm
 
@@ -480,15 +479,14 @@ class RemoveSpikes(Transformation):
             spike_mask = mask_from_datacondition(norm_data < self.threshold)
     
         # Use previously defined fill_region to fill spikes
-        match self.method:
-            case "laplace":
-                data = LaplaceFillIn(np.isnan(spike_mask)).transform(data)
-            case "median":
-                data = ValueFillIn(spike_mask,np.nanmedian(data)).transform(data)
-            case "manual":
-                data = ValueFillIn(spike_mask,self.value).transform(data)
-            case _:
-                data = spike_mask*data
+        if self.method == "laplace":
+            data = LaplaceFillIn(np.isnan(spike_mask)).transform(data)
+        elif self.method == "median":
+            data = ValueFillIn(spike_mask,np.nanmedian(data)).transform(data)
+        elif self.method == "manual":
+            data = ValueFillIn(spike_mask,self.value).transform(data)
+        else:
+            data = spike_mask*data
 
         return data
 

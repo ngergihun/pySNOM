@@ -2,8 +2,8 @@
 
 ## Installation
 
-pySNOM supports Python 3.10 and newer. Install the package from the repository
-root with:
+pySNOM supports Python 3.9 and newer. Reading GSF files (`GsfReader`) needs
+Python 3.10 or newer. Install the package from the repository root with:
 
 ```console
 python -m pip install .

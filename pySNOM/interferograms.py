@@ -226,11 +226,10 @@ class InterpolateInterferogram(Transformation):
 
         newmaxis = np.zeros(np.shape(maxis))
 
-        match self.method:
-            case "spline":
-                interp_object = CubicSpline
-            case "linear":
-                interp_object = interp1d
+        if self.method == "spline":
+            interp_object = CubicSpline
+        elif self.method == "linear":
+            interp_object = interp1d
 
         # in case of processing multiple interferograms in a 2d array we have to take the median
         # sometimes the point locations has large jumps at the beginning (neaspec machine artifact)
@@ -342,17 +341,16 @@ class ProcessSingleChannel(Transformation):
             (neaifg.parameters["Averaging"], neaifg.parameters["PixelArea"][2]),
         )
 
-        match self.method:
-            case "abs":
-                IFG = np.abs(ifgA * np.exp(ifgP * complex(1j)))
-            case "real":
-                IFG = np.real(ifgA * np.exp(ifgP * complex(1j)))
-            case "imag":
-                IFG = np.imag(ifgA * np.exp(ifgP * complex(1j)))
-            case "complex":
-                IFG = ifgA * np.exp(ifgP * complex(1j))
-            case "simple":
-                IFG = ifgA
+        if self.method == "abs":
+            IFG = np.abs(ifgA * np.exp(ifgP * complex(1j)))
+        elif self.method == "real":
+            IFG = np.real(ifgA * np.exp(ifgP * complex(1j)))
+        elif self.method == "imag":
+            IFG = np.imag(ifgA * np.exp(ifgP * complex(1j)))
+        elif self.method == "complex":
+            IFG = ifgA * np.exp(ifgP * complex(1j))
+        elif self.method == "simple":
+            IFG = ifgA
 
         #  Interpolate
         IFG, Maxis = InterpolateInterferogram(method=self.interpmethod).transform(
